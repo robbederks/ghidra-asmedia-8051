@@ -53,6 +53,11 @@ define register offset=0x82  size=1 [ DPL DPH ];
 define register offset=0x93  size=1 [ DPX ];
 define register offset=0x96  size=1 [ PSBANK ];
 
+define register offset=0x50 size=4 [ asmediaContext ];
+define context asmediaContext
+  xdataBankKnown = (0,0) noflow
+  xdataBank      = (1,1) noflow
+;
 
 define register offset=0x40  size=$(SP_SIZE) [ SP ];
 define register offset=0x44  size=$(PTRSIZE) [ PC ];
@@ -244,11 +249,15 @@ ADPTR:   "@A+"^DPTR is ophi & DPTR		{ ptr:$(PTRSIZE) = zext(DPTR) + zext(ACC); e
 
 APC:     "@A+PC"    is epsilon			{ tmp:$(PTRSIZE) = inst_next + zext(ACC); export tmp; }
 
-ATDPTR:  "@"^DPTR   is ophi	& DPTR	{ ptr:3 = (zext(DPX) << 16) | zext(DPTR); export *[EXTMEM]:1 ptr; }
+ATDPTR:  "@"^DPTR   is ophi	& DPTR & xdataBankKnown=0	{ ptr:3 = (zext(DPX) << 16) | zext(DPTR); export *[EXTMEM]:1 ptr; }
+ATDPTR:  "@"^DPTR   is ophi	& DPTR & xdataBankKnown=1 & xdataBank=0	{ ptr:3 = zext(DPTR); export *[EXTMEM]:1 ptr; }
+ATDPTR:  "@"^DPTR   is ophi	& DPTR & xdataBankKnown=1 & xdataBank=1	{ ptr:3 = 0x10000:3 | zext(DPTR); export *[EXTMEM]:1 ptr; }
 
 Ri:      @ri       is ri      { export *[INTMEM]:1 ri; }
 
-RiX:     @ri       is ri      { ptr:3 = (zext(DPX) << 16) | zext(ri); export *[EXTMEM]:1 ptr; } # limited to 8-bit external data address (I/O state can be used to produce 16-bit addr)
+RiX:     @ri       is ri & xdataBankKnown=0      { ptr:3 = (zext(DPX) << 16) | zext(ri); export *[EXTMEM]:1 ptr; } # limited to 8-bit external data address (I/O state can be used to produce 16-bit addr)
+RiX:     @ri       is ri & xdataBankKnown=1 & xdataBank=0      { ptr:3 = zext(ri); export *[EXTMEM]:1 ptr; } # limited to 8-bit external data address (I/O state can be used to produce 16-bit addr)
+RiX:     @ri       is ri & xdataBankKnown=1 & xdataBank=1      { ptr:3 = 0x10000:3 | zext(ri); export *[EXTMEM]:1 ptr; } # limited to 8-bit external data address (I/O state can be used to produce 16-bit addr)
 
 Data:    "#"data   is data	  { export *[const]:1 data; }
 Data16:  "#"data16 is data16  { export *[const]:2 data16; }
@@ -524,4 +533,3 @@ pc:2 = 0; pop16(pc); return[pc];
 :XRL Areg,Data   is $(GROUP1) & ophi=6 & oplo=4 & Areg; Data	{ ACC = ACC ^ Data; }
 :XRL Direct,Areg is $(GROUP1) & ophi=6 & oplo=2 & Areg; Direct	{ Direct = Direct ^ ACC; }
 :XRL Direct,Data is $(GROUP1) & ophi=6 & oplo=3; Direct; Data	{ Direct = Direct ^ Data; }
-

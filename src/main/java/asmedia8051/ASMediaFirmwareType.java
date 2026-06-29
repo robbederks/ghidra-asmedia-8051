@@ -35,6 +35,11 @@ public enum ASMediaFirmwareType {
 	IMAGE("Flash or Promontory Image"),
 
 	/**
+	 * A USB-to-NVMe bridge image with an ASMedia length/checksum/CRC wrapper.
+	 */
+	BRIDGE_IMAGE("USB-to-NVMe Bridge Image"),
+
+	/**
 	 * A raw binary file with no structured firmware header.
 	 */
 	RAW("Raw Binary");

@@ -19,10 +19,14 @@
 package asmedia8051;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.zip.CRC32;
 
 import ghidra.app.util.MemoryBlockUtils;
 import ghidra.app.util.Option;
@@ -38,7 +42,11 @@ import ghidra.program.database.mem.FileBytes;
 import ghidra.program.flatapi.FlatProgramAPI;
 import ghidra.program.model.address.AddressOverflowException;
 import ghidra.program.model.lang.LanguageCompilerSpecPair;
+import ghidra.program.model.lang.Register;
+import ghidra.program.model.lang.RegisterValue;
+import ghidra.program.model.listing.ContextChangeException;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.listing.ProgramContext;
 import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.mem.MemoryConflictException;
@@ -53,6 +61,18 @@ public class ASMedia8051Loader extends AbstractProgramWrapperLoader {
 
 	private final static String FIRMWARE_TYPE_OPTION_NAME = "Firmware Type";
 	private final static ASMediaFirmwareType FIRMWARE_TYPE_OPTION_DEFAULT = ASMediaFirmwareType.AUTO;
+
+	private final static long BRIDGE_WRAPPER_HEADER_SIZE = 4;
+	private final static long BRIDGE_WRAPPER_FOOTER_SIZE = 6;
+	private final static int BRIDGE_WRAPPER_MARKER = 0xa5;
+
+	private final static long ASM246X_BODY_LENGTH = 0x17ed6;
+	private final static long ASM246X_COMMON_SIZE = 0x8000;
+	private final static long ASM246X_BANK_SIZE = 0x7f6b;
+	private final static long ASM246X_BANK0_BODY_OFFSET = ASM246X_COMMON_SIZE;
+	private final static long ASM246X_BANK1_BODY_OFFSET = ASM246X_COMMON_SIZE + ASM246X_BANK_SIZE;
+	private final static long ASM246X_BANK_LOAD_ADDRESS = 0x8000;
+	private final static long ASM246X_DIRECT_MOVX_SCAN_LIMIT = 32;
 
 	@Override
 	public String getName() {
@@ -98,6 +118,179 @@ public class ASMedia8051Loader extends AbstractProgramWrapperLoader {
 		loadRawBinary(provider, 12, codeLen, ASMediaXhcType.UNKNOWN, program, monitor, log);
 	}
 
+	private long getWrappedBridgeBodyLength(ByteProvider provider) throws IOException {
+		if (provider.length() < BRIDGE_WRAPPER_HEADER_SIZE + BRIDGE_WRAPPER_FOOTER_SIZE) {
+			return -1;
+		}
+
+		long bodyLength = ASMediaUtils.littleEndianToLong(provider.readBytes(0, 4));
+		long expectedLength = BRIDGE_WRAPPER_HEADER_SIZE + bodyLength + BRIDGE_WRAPPER_FOOTER_SIZE;
+		if (provider.length() != expectedLength) {
+			return -1;
+		}
+
+		return bodyLength;
+	}
+
+	private boolean hasValidWrappedBridgeFooter(ByteProvider provider, long bodyLength) throws IOException {
+		long footerOffset = BRIDGE_WRAPPER_HEADER_SIZE + bodyLength;
+		byte[] footer = provider.readBytes(footerOffset, BRIDGE_WRAPPER_FOOTER_SIZE);
+		if ((footer[0] & 0xff) != BRIDGE_WRAPPER_MARKER) {
+			return false;
+		}
+
+		byte[] body = provider.readBytes(BRIDGE_WRAPPER_HEADER_SIZE, bodyLength);
+		int checksum = 0;
+		CRC32 crc32 = new CRC32();
+		crc32.update(body);
+		for (byte b : body) {
+			checksum = (checksum + (b & 0xff)) & 0xff;
+		}
+
+		long expectedCrc = ASMediaUtils.littleEndianToLong(Arrays.copyOfRange(footer, 2, 6));
+		return checksum == (footer[1] & 0xff) && crc32.getValue() == expectedCrc;
+	}
+
+	private boolean isAsm246xBridgeImage(ByteProvider provider) throws IOException {
+		long bodyLength = getWrappedBridgeBodyLength(provider);
+		if (bodyLength != ASM246X_BODY_LENGTH) {
+			return false;
+		}
+
+		return hasValidWrappedBridgeFooter(provider, bodyLength);
+	}
+
+	private MemoryBlock createCodeBlock(Memory mem, String name, FlatProgramAPI api, FileBytes fileBytes,
+			long fileBytesOffset, long loadAddress, long length, boolean overlay)
+			throws AddressOverflowException, LockException, MemoryConflictException {
+		MemoryBlock block = mem.createInitializedBlock(name, api.toAddr("CODE:0x" + Long.toHexString(loadAddress)),
+			fileBytes, fileBytesOffset, length, overlay);
+		block.setPermissions(true, false, true);
+		block.setVolatile(false);
+		return block;
+	}
+
+	private void loadDefaultXramAndMmio(Program program, ASMediaXhcType type, FlatProgramAPI api)
+			throws AddressOverflowException, LockException, MemoryConflictException {
+		Memory mem = program.getMemory();
+		ASMediaXhcMetadata.FwChipMetadata metadata = ASMediaXhcMetadata.getFwChipMetadata(type);
+
+		for (ASMediaXhcMetadata.MemoryRegion region : metadata.regions()) {
+			MemoryBlock block = mem.createUninitializedBlock(region.name(),
+				api.toAddr("EXTMEM:0x" + Long.toHexString(region.baseAddress())), region.size(), false);
+			block.setPermissions(true, true, false);
+			block.setVolatile(true);
+		}
+	}
+
+	private void loadAsm246xBridgeImage(ByteProvider provider, Program program, TaskMonitor monitor, MessageLog log)
+			throws CancelledException, IOException {
+		long bodyLength = getWrappedBridgeBodyLength(provider);
+		if (bodyLength != ASM246X_BODY_LENGTH || !hasValidWrappedBridgeFooter(provider, bodyLength)) {
+			throw new IOException("Binary is not a valid ASM246x USB-to-NVMe bridge firmware image.");
+		}
+
+		Memory mem = program.getMemory();
+		FlatProgramAPI api = new FlatProgramAPI(program);
+		FileBytes fileBytes = MemoryBlockUtils.createFileBytes(program, provider, BRIDGE_WRAPPER_HEADER_SIZE,
+			bodyLength, monitor);
+
+		try {
+			MemoryBlock common = createCodeBlock(mem, "CODE_COMMON", api, fileBytes, 0, 0x0000,
+				ASM246X_COMMON_SIZE, false);
+			MemoryBlock bank0 = createCodeBlock(mem, "CODE_BANK0", api, fileBytes, ASM246X_BANK0_BODY_OFFSET,
+				ASM246X_BANK_LOAD_ADDRESS, ASM246X_BANK_SIZE, false);
+			MemoryBlock bank1 = createCodeBlock(mem, "CODE_BANK1", api, fileBytes, ASM246X_BANK1_BODY_OFFSET,
+				ASM246X_BANK_LOAD_ADDRESS, ASM246X_BANK_SIZE, true);
+
+			loadDefaultXramAndMmio(program, ASMediaXhcType.UNKNOWN, api);
+
+			byte[] body = provider.readBytes(BRIDGE_WRAPPER_HEADER_SIZE, bodyLength);
+			int movxContextCount = markAsm246xDirectMovxXdataBank0(program, body, common, 0,
+				ASM246X_COMMON_SIZE);
+			movxContextCount += markAsm246xDirectMovxXdataBank0(program, body, bank0,
+				ASM246X_BANK0_BODY_OFFSET, ASM246X_BANK_SIZE);
+			movxContextCount += markAsm246xDirectMovxXdataBank0(program, body, bank1,
+				ASM246X_BANK1_BODY_OFFSET, ASM246X_BANK_SIZE);
+
+			log.appendMsg(String.format(
+				"Loaded ASM246x bridge image: body=0x%x, common=0x%x, upper banks=2 * 0x%x at CODE:0x%x; xdata-bank contexts=%d",
+				bodyLength, ASM246X_COMMON_SIZE, ASM246X_BANK_SIZE, ASM246X_BANK_LOAD_ADDRESS,
+				movxContextCount));
+		} catch (AddressOverflowException | LockException | MemoryConflictException |
+				ContextChangeException e) {
+			throw new IOException(e);
+		}
+	}
+
+	private int markAsm246xDirectMovxXdataBank0(Program program, byte[] body, MemoryBlock block,
+			long bodyOffset, long blockLength) throws AddressOverflowException, ContextChangeException {
+		ProgramContext context = program.getProgramContext();
+		Register knownRegister = context.getRegister("xdataBankKnown");
+		Register bankRegister = context.getRegister("xdataBank");
+		if (knownRegister == null || bankRegister == null) {
+			return 0;
+		}
+
+		int count = 0;
+		Set<Long> markedOffsets = new HashSet<>();
+		for (long offset = 0; offset + 3 <= blockLength; offset++) {
+			int bodyIndex = (int)(bodyOffset + offset);
+			if ((body[bodyIndex] & 0xff) != 0x90) {
+				continue;
+			}
+			count += markAsm246xDirectMovxXdataBank0FromDptr(context, knownRegister, bankRegister,
+				block, body, bodyOffset, blockLength, offset, markedOffsets);
+		}
+		return count;
+	}
+
+	private int markAsm246xDirectMovxXdataBank0FromDptr(ProgramContext context, Register knownRegister,
+			Register bankRegister, MemoryBlock block, byte[] body, long bodyOffset, long blockLength,
+			long dptrOffset, Set<Long> markedOffsets)
+			throws AddressOverflowException, ContextChangeException {
+		long scanOffset = dptrOffset + 3;
+		long scanLimit = Math.min(blockLength, dptrOffset + ASM246X_DIRECT_MOVX_SCAN_LIMIT);
+		int count = 0;
+
+		while (scanOffset < scanLimit) {
+			int bodyIndex = (int)(bodyOffset + scanOffset);
+			int opcode = ASMedia8051InstructionInfo.unsignedByte(body, bodyIndex);
+
+			if (opcode == 0x90) {
+				break;
+			}
+			if (opcode == 0xe0 || opcode == 0xf0) {
+				if (markedOffsets.add(scanOffset)) {
+					ghidra.program.model.address.Address movxAddress = block.getStart().add(scanOffset);
+					context.setRegisterValue(movxAddress, movxAddress,
+						new RegisterValue(knownRegister, BigInteger.ONE));
+					context.setRegisterValue(movxAddress, movxAddress,
+						new RegisterValue(bankRegister, BigInteger.ZERO));
+					count++;
+				}
+				scanOffset++;
+				continue;
+			}
+			if (opcode == 0xa3) {
+				scanOffset++;
+				continue;
+			}
+			if (ASMedia8051InstructionInfo.isControlFlowBoundary(opcode) ||
+					ASMedia8051InstructionInfo.clobbersDptrOrDpx(body, bodyIndex, body.length)) {
+				break;
+			}
+
+			int length = ASMedia8051InstructionInfo.length(opcode);
+			if (length <= 0 || scanOffset + length > blockLength) {
+				break;
+			}
+			scanOffset += length;
+		}
+
+		return count;
+	}
+
 	private void loadRawBinary(ByteProvider provider, Program program, TaskMonitor monitor, MessageLog log)
 			throws CancelledException, IOException {
 		loadRawBinary(provider, 0, provider.length(), ASMediaXhcType.UNKNOWN, program, monitor, log);
@@ -112,16 +305,13 @@ public class ASMedia8051Loader extends AbstractProgramWrapperLoader {
 		long fileSize = fileBytes.getSize();
 
 		try {
-			// Load the CODE blocks
+			// Load the CODE blocks.
 
-			// First 0xC000 bytes are the common bank
+			// First 0xC000 bytes are the common bank.
 			int firstChunkSize = Math.min(0xC000, (int)fileSize);
-			MemoryBlock com = mem.createInitializedBlock("BANK_COM", api.toAddr("CODE:0x0000"),
-				fileBytes, 0, firstChunkSize, false);
-			com.setPermissions(true, false, true);
-			com.setVolatile(false);
+			createCodeBlock(mem, "BANK_COM", api, fileBytes, 0, 0x0000, firstChunkSize, false);
 
-			// Remaining bytes in 0x4000 chunks
+			// Remaining bytes in 0x4000 chunks.
 			long remainingSize = fileSize - firstChunkSize;
 			int bankCount = (int)(remainingSize / 0x4000);
 			if (remainingSize % 0x4000 > 0) {
@@ -130,11 +320,7 @@ public class ASMedia8051Loader extends AbstractProgramWrapperLoader {
 			long offsetInFile = firstChunkSize;
 			for (int i = 0; i < bankCount; i++) {
 				int chunkSize = Math.min(0x4000, (int)(fileSize - offsetInFile));
-
-				MemoryBlock bank = mem.createInitializedBlock("BANK_" + i, api.toAddr("CODE:0xC000"),
-					fileBytes, offsetInFile, chunkSize, i > 0);
-				bank.setPermissions(true, false, true);
-				bank.setVolatile(false);
+				createCodeBlock(mem, "BANK_" + i, api, fileBytes, offsetInFile, 0xC000, chunkSize, i > 0);
 
 				offsetInFile += chunkSize;
 			}
@@ -153,15 +339,7 @@ public class ASMedia8051Loader extends AbstractProgramWrapperLoader {
 				log.appendMsg("Platform detected from firmware: " + type.toString() + " ( \"" + platformIdString + "\" / [" + platformIdHex + "] )");
 			}
 
-			// Lookup chip metadata
-			ASMediaXhcMetadata.FwChipMetadata metadata = ASMediaXhcMetadata.getFwChipMetadata(type);
-
-			// Load XRAM and MMIO blocks based on metadata
-			for (ASMediaXhcMetadata.MemoryRegion region : metadata.regions()) {
-				MemoryBlock block = mem.createUninitializedBlock(region.name(), api.toAddr("EXTMEM:0x" + Long.toHexString(region.baseAddress())), region.size(), false);
-				block.setPermissions(true, true, false);
-				block.setVolatile(true);
-			}
+			loadDefaultXramAndMmio(program, type, api);
 
 		} catch (AddressOverflowException | LockException | MemoryConflictException e) {
 			throw new IOException(e);
@@ -198,6 +376,10 @@ public class ASMedia8051Loader extends AbstractProgramWrapperLoader {
 					// Regular flash image
 					log.appendMsg("Detected firmware type: Flash Image");
 					loadFlashImage(provider, program, monitor, log);
+				} else if (isAsm246xBridgeImage(provider)) {
+					// USB-to-NVMe bridge image
+					log.appendMsg("Detected firmware type: ASM246x Bridge Image");
+					loadAsm246xBridgeImage(provider, program, monitor, log);
 				} else {
 					// Raw binary
 					if (firmwareType == ASMediaFirmwareType.IMAGE) {
@@ -207,6 +389,7 @@ public class ASMedia8051Loader extends AbstractProgramWrapperLoader {
 					loadRawBinary(provider, program, monitor, log);
 				}
 			}
+			case ASMediaFirmwareType.BRIDGE_IMAGE -> loadAsm246xBridgeImage(provider, program, monitor, log);
 			case ASMediaFirmwareType.RAW -> loadRawBinary(provider, program, monitor, log);
 		}
 	}

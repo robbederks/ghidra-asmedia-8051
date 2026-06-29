@@ -3,7 +3,7 @@
 <processor_spec>
 
   <programcounter register="PC"/>
-  
+
   <volatile outputop="write_volatile" inputop="read_volatile">
     <range space="SFR" first="0x0" last="0xFF"/>
     <range space="BITS" first="0x80" last="0xFF"/>
@@ -352,9 +352,23 @@
     <memory_block name="INTMEM" start_address="INTMEM:20" length="0xe0" initialized="false"/>
     <memory_block name="BITS" start_address="BITS:00" bit_mapped_address="INTMEM:20" length="0x80"/>
     <memory_block name="SFR" start_address="SFR:80" length="0x80" initialized="false"/>
-    
-    <!--  BUG: SFR-BITS do not map properly since only every 8th SFR register is mapped (e.g., 0x80, 0x88, 0x90 ... 0xF0, 0xF8) -->
-    <memory_block name="SFR-BITS" start_address="BITS:80" bit_mapped_address="SFR:80" length="0x80"/>
+
+    <memory_block name="SFR_BITS_80" start_address="BITS:80" bit_mapped_address="SFR:80" length="0x8"/>
+    <memory_block name="SFR_BITS_88" start_address="BITS:88" bit_mapped_address="SFR:88" length="0x8"/>
+    <memory_block name="SFR_BITS_90" start_address="BITS:90" bit_mapped_address="SFR:90" length="0x8"/>
+    <memory_block name="SFR_BITS_98" start_address="BITS:98" bit_mapped_address="SFR:98" length="0x8"/>
+    <memory_block name="SFR_BITS_A0" start_address="BITS:a0" bit_mapped_address="SFR:a0" length="0x8"/>
+    <memory_block name="SFR_BITS_A8" start_address="BITS:a8" bit_mapped_address="SFR:a8" length="0x8"/>
+    <memory_block name="SFR_BITS_B0" start_address="BITS:b0" bit_mapped_address="SFR:b0" length="0x8"/>
+    <memory_block name="SFR_BITS_B8" start_address="BITS:b8" bit_mapped_address="SFR:b8" length="0x8"/>
+    <memory_block name="SFR_BITS_C0" start_address="BITS:c0" bit_mapped_address="SFR:c0" length="0x8"/>
+    <memory_block name="SFR_BITS_C8" start_address="BITS:c8" bit_mapped_address="SFR:c8" length="0x8"/>
+    <memory_block name="SFR_BITS_D0" start_address="BITS:d0" bit_mapped_address="SFR:d0" length="0x8"/>
+    <memory_block name="SFR_BITS_D8" start_address="BITS:d8" bit_mapped_address="SFR:d8" length="0x8"/>
+    <memory_block name="SFR_BITS_E0" start_address="BITS:e0" bit_mapped_address="SFR:e0" length="0x8"/>
+    <memory_block name="SFR_BITS_E8" start_address="BITS:e8" bit_mapped_address="SFR:e8" length="0x8"/>
+    <memory_block name="SFR_BITS_F0" start_address="BITS:f0" bit_mapped_address="SFR:f0" length="0x8"/>
+    <memory_block name="SFR_BITS_F8" start_address="BITS:f8" bit_mapped_address="SFR:f8" length="0x8"/>
     
   </default_memory_blocks>
   
